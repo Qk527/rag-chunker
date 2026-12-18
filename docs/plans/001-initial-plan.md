@@ -1,6 +1,6 @@
 # 001 — Initial plan: a RAG text chunker in Rust
 
-Status: proposed · Date: 2026-12-18
+Status: proposed · Date: 2026-12-18 · Amended by: [002](002-stable-ids-and-diff.md)
 
 ## Goal
 

@@ -1,18 +1,30 @@
 //! Phase 1: fixed-size chunks with overlap, measured in characters.
 //!
-//! Each chunk owns its text (`String`). Phase 2 will replace that with a
-//! borrowed `&str` so no text is copied.
+//! Phase 2: chunks borrow their text from the source (`&'a str`) instead of
+//! copying it, and chunk boundaries are found without a lookup table.
 
 /// One piece of the source text.
 ///
 /// `start` and `end` are byte offsets into the source, so
 /// `&source[start..end] == text` always holds.
+///
+/// The lifetime `'a` says a chunk can't outlive the text it points into.
+/// The compiler rejects this, because `text` is freed while `chunks` is still
+/// in use:
+///
+/// ```compile_fail
+/// let chunks = {
+///     let text = String::from("hola mundo");
+///     rag_chunker::chunk(&text, 4, 0).unwrap()
+/// }; // `text` is dropped here...
+/// println!("{}", chunks[0].text); // ...so this would read freed memory.
+/// ```
 #[derive(Debug, PartialEq)]
-pub struct Chunk {
+pub struct Chunk<'a> {
     pub id: usize,
     pub start: usize,
     pub end: usize,
-    pub text: String,
+    pub text: &'a str,
 }
 
 /// Splits `text` into chunks of at most `size` characters, where each chunk
@@ -20,7 +32,7 @@ pub struct Chunk {
 ///
 /// Sizes count `char`s (Unicode scalar values), never bytes, so a chunk never
 /// cuts a multi-byte character such as `ñ` or an emoji in half.
-pub fn chunk(text: &str, size: usize, overlap: usize) -> Result<Vec<Chunk>, String> {
+pub fn chunk(text: &str, size: usize, overlap: usize) -> Result<Vec<Chunk<'_>>, String> {
     if size == 0 {
         return Err("size must be greater than 0".to_string());
     }
@@ -30,35 +42,35 @@ pub fn chunk(text: &str, size: usize, overlap: usize) -> Result<Vec<Chunk>, Stri
         ));
     }
 
-    // Byte offset where each character starts, plus the end of the text.
-    // ponytail: 8 bytes per char of extra memory; phase 5 (large files) will
-    // walk char_indices lazily instead.
-    let bounds: Vec<usize> = text
-        .char_indices()
-        .map(|(byte, _)| byte)
-        .chain(std::iter::once(text.len()))
-        .collect();
-    let char_count = bounds.len() - 1;
-
     let step = size - overlap;
     let mut chunks = Vec::new();
-    for first_char in (0..char_count).step_by(step) {
-        let last_char = (first_char + size).min(char_count);
-        let (start, end) = (bounds[first_char], bounds[last_char]);
+    let mut start = 0;
+    while start < text.len() {
+        let end = skip_chars(text, start, size);
         chunks.push(Chunk {
             id: chunks.len(),
             start,
             end,
-            text: text[start..end].to_string(),
+            text: &text[start..end],
         });
-        if last_char == char_count {
+        if end == text.len() {
             break; // this chunk reached the end; another would only repeat overlap
         }
+        start = skip_chars(text, start, step);
     }
     Ok(chunks)
 }
 
-impl Chunk {
+/// Byte offset reached after moving `n` characters forward from byte `from`,
+/// or the end of the text if it has fewer than `n` characters left.
+fn skip_chars(text: &str, from: usize, n: usize) -> usize {
+    text[from..]
+        .char_indices()
+        .nth(n)
+        .map_or(text.len(), |(offset, _)| from + offset)
+}
+
+impl Chunk<'_> {
     /// One JSONL line: `{"id":0,"start":0,"end":12,"text":"..."}`.
     pub fn to_json(&self) -> String {
         format!(
@@ -66,7 +78,7 @@ impl Chunk {
             self.id,
             self.start,
             self.end,
-            escape_json(&self.text)
+            escape_json(self.text)
         )
     }
 }
@@ -117,14 +129,14 @@ mod tests {
     #[test]
     fn ascii_with_overlap() {
         let chunks = chunk("abcdefghij", 4, 1).unwrap();
-        let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        let texts: Vec<&str> = chunks.iter().map(|c| c.text).collect();
         assert_eq!(texts, ["abcd", "defg", "ghij"]);
     }
 
     #[test]
     fn no_overlap() {
         let chunks = chunk("abcdefghij", 4, 0).unwrap();
-        let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        let texts: Vec<&str> = chunks.iter().map(|c| c.text).collect();
         assert_eq!(texts, ["abcd", "efgh", "ij"]);
     }
 
@@ -167,7 +179,7 @@ mod tests {
             id: 7,
             start: 0,
             end: 1,
-            text: "a\"b\\c\nd\u{1}é".to_string(),
+            text: "a\"b\\c\nd\u{1}é",
         };
         assert_eq!(
             c.to_json(),
